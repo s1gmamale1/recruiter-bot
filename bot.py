@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 TASHKENT = pytz.timezone("Asia/Tashkent")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID"))
+GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0"))
 
 # Conversation state for registration
 WAITING_FOR_NAME = 1
