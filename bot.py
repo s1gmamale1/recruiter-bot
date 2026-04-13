@@ -1,289 +1,201 @@
-import logging
 import os
-import re
-import json
-from datetime import datetime
-import pytz
+import logging
+import anthropic
+import base64
+import httpx
 from telegram import Update
-from telegram.ext import (
-    Application, MessageHandler, CommandHandler,
-    ContextTypes, filters, ConversationHandler
-)
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sheets import append_report_row, get_submitted_today
-from dotenv import load_dotenv
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-load_dotenv()
-
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-TASHKENT = pytz.timezone("Asia/Tashkent")
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0"))
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 
-# Conversation state for registration
-WAITING_FOR_NAME = 1
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
-# In-memory recruiter registry {telegram_id: full_name}
-# Persisted to recruiters.json
-REGISTRY_FILE = "recruiters.json"
+SYSTEM_PROMPT = """You are an expert Indeed job post analyzer specializing in CDL truck driver recruitment. 
 
-def load_registry() -> dict:
-    if os.path.exists(REGISTRY_FILE):
-        with open(REGISTRY_FILE) as f:
-            return json.load(f)
-    return {}
+You analyze job posts against TWO frameworks:
+1. INDEED OFFICIAL POLICY (from indeed.com/hire - January 2026) - rules Indeed enforces
+2. PROVEN BEST PRACTICES - from real-world analysis of top-performing CDL posts
 
-def save_registry(registry: dict):
-    with open(REGISTRY_FILE, "w") as f:
-        json.dump(registry, f, indent=2)
+When analyzing a job post, always provide:
 
-registry = load_registry()
+**OVERALL SCORE: X/10**
 
-# ── Report parser ──────────────────────────────────────────────────────────────
+**INDEED POLICY ISSUES** (label each with 🔵 POLICY):
+- Things that violate Indeed's official rules and can get posts removed/suppressed
 
-MUST_FIELDS = [
-    ("date",           r"#(\d{2}/\d{2}/\d{4})"),
-    ("leads_am",       r"Leads Received AM\s*[-–]\s*(.+)"),
-    ("leads_pm",       r"Leads Received PM\s*[-–]\s*(.+)"),
-    ("total_leads",    r"Total Number of Leads\s*[-–]\s*(.+)"),
-    ("total_incoming", r"Total Incoming Candidates\s*[-–]\s*(.+)"),
-    ("submissions",    r"Number of submissions:\s*(.+)"),
-]
+**BEST PRACTICE GAPS** (label each with 🟢 BEST PRACTICE):
+- Things that top-performing posts do that this post is missing
 
-OPTIONAL_FIELDS = [
-    ("dqp",  r"(?:✔️|✔)?\s*DQP[^:]*:\s*(.*)"),
-    ("dq",   r"(?:🚫)?\s*DQ from DQP\s*:\s*(.*)"),
-    ("hire", r"(?:👑)?\s*Hire\s*:\s*(.*)"),
-]
+**WHAT'S GOOD** ✅:
+- Genuine strengths to keep
 
-DRIVER_BLOCK_RE = re.compile(
-    r"Number of submissions:.*?\n(.*?)(?=(?:✔️|✔|🚫|👑|DQP|DQ from|Hire)|$)",
-    re.DOTALL | re.IGNORECASE
-)
+**TOP FIXES** (numbered, most urgent first):
+- Specific actionable changes
 
-def parse_report(text: str) -> tuple:
-    data, missing = {}, []
-    for key, pattern in MUST_FIELDS:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m:
-            data[key] = m.group(1).strip()
+**REWRITTEN TITLE SUGGESTION**:
+- A stronger title following best practices
+
+Keep your response clear, direct, and actionable. Use plain text formatting suitable for Telegram.
+
+Key Indeed policies to check:
+- Title must be clear, no clickbait, no ALL CAPS, no special characters like $$$
+- Pay must be shown as a specific range (not "competitive pay")
+- No duplicate content across locations
+- Location must be accurate
+- No discriminatory language
+- One role per post (multiple roles requires sponsorship)
+- No keyword stuffing
+
+Key best practices to check:
+- Annual salary shown alongside weekly pay
+- CPM rate and progression stated
+- Home time clearly specified (NOT "34-hour reset" as home time)
+- Named recruiter + phone number in apply section
+- 24-hour response promise
+- Equipment make, model, year specified
+- Location radius stated (e.g. "within 50 miles of X")
+- Benefits listed IN the description body
+- Responsibilities section with 5-6 specific duties
+- Sign-on bonus if competitive
+- "Why This Position?" section addressing driver objections"""
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    welcome = """👋 Welcome to the Indeed Job Post Analyzer!
+
+I analyze CDL job posts against:
+🔵 Indeed's Official Policies
+🟢 Proven Best Practices from real post data
+
+**How to use me:**
+Simply paste your job post text and I'll give you:
+• Overall score (out of 10)
+• Policy violations to fix
+• Best practice gaps
+• What's working well
+• Rewritten title suggestion
+
+You can also send a screenshot of a job post!
+
+Send me a job post to get started. 🚀"""
+    await update.message.reply_text(welcome, parse_mode='Markdown')
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    help_text = """📋 **How to use this bot:**
+
+1. **Paste job post text** — Copy the full job description and send it
+2. **Send a screenshot** — Take a photo of the job post and send it
+
+**What you'll get:**
+• Score out of 10
+• 🔵 Indeed policy issues (can get post removed)
+• 🟢 Best practice gaps (hurts performance)
+• ✅ What's already good
+• Top fixes in priority order
+• Suggested title rewrite
+
+**Commands:**
+/start — Welcome message
+/help — This help message
+
+Questions? Contact your admin."""
+    await update.message.reply_text(help_text, parse_mode='Markdown')
+
+async def analyze_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    job_post = update.message.text
+    if len(job_post) < 50:
+        await update.message.reply_text("That looks too short to be a job post. Please paste the full job description.")
+        return
+    
+    thinking_msg = await update.message.reply_text("🔍 Analyzing your job post... please wait.")
+    
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=1500,
+            system=SYSTEM_PROMPT,
+            messages=[
+                {"role": "user", "content": f"Please analyze this job post:\n\n{job_post}"}
+            ]
+        )
+        analysis = response.content[0].text
+        await thinking_msg.delete()
+        
+        # Split if too long for Telegram (4096 char limit)
+        if len(analysis) > 4000:
+            parts = [analysis[i:i+4000] for i in range(0, len(analysis), 4000)]
+            for part in parts:
+                await update.message.reply_text(part)
         else:
-            missing.append(key.replace("_", " ").title())
-    if missing:
-        return None, missing
-    driver_match = DRIVER_BLOCK_RE.search(text)
-    data["driver_names"] = driver_match.group(1).strip() if driver_match else ""
-    for key, pattern in OPTIONAL_FIELDS:
-        m = re.search(pattern, text, re.IGNORECASE)
-        data[key] = m.group(1).strip() if m and m.group(1).strip() else ""
-    return data, []
-
-# ── Registration handlers ──────────────────────────────────────────────────────
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = str(update.effective_user.id)
-    if user_id in registry:
-        await update.message.reply_text(
-            f"✅ You are already registered as: {registry[user_id]}\n"
-            f"You can submit your daily report anytime!"
-        )
-        return ConversationHandler.END
-    await update.message.reply_text(
-        "👋 Welcome! To register, please reply with your full name.\n"
-        "(Example: John Smith)"
-    )
-    return WAITING_FOR_NAME
-
-async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = str(update.effective_user.id)
-    name = update.message.text.strip()
-    if len(name) < 2 or len(name) > 60:
-        await update.message.reply_text("Please enter a valid full name (2-60 characters).")
-        return WAITING_FOR_NAME
-    registry[user_id] = name
-    save_registry(registry)
-    await update.message.reply_text(
-        f"✅ Registered! Welcome, {name}!\n\n"
-        f"You can now submit your daily report. Use /template to get the format."
-    )
-    return ConversationHandler.END
-
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Registration cancelled.")
-    return ConversationHandler.END
-
-# ── Report handler ─────────────────────────────────────────────────────────────
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or not msg.text:
-        return
-    text = msg.text.strip()
-    if not re.match(r"#\d{2}/\d{2}/\d{4}", text):
-        return
-
-    user_id = str(msg.from_user.id)
-
-    # Must be registered
-    if user_id not in registry:
-        await msg.reply_text(
-            "⚠️ You are not registered yet!\n"
-            "Please send /start first to register your name."
-        )
-        return
-
-    recruiter_name = registry[user_id]
-    data, missing = parse_report(text)
-
-    if missing:
-        fields_list = "\n".join(f"  • {f}" for f in missing)
-        await msg.reply_text(
-            f"❌ {recruiter_name}, your report is missing required fields:\n\n"
-            f"{fields_list}\n\n"
-            f"Please fix and resubmit. Use /template to see the full format."
-        )
-        return
-
-    try:
-        append_report_row(recruiter_name, int(user_id), data)
+            await update.message.reply_text(analysis)
+            
     except Exception as e:
-        logger.error(f"Sheets error: {e}")
-        await msg.reply_text("⚠️ Report received but failed to save to Google Sheets. Please contact admin.")
-        return
+        await thinking_msg.delete()
+        await update.message.reply_text(f"❌ Error analyzing post: {str(e)}\nPlease try again.")
 
-    optional_lines = []
-    if data.get("dqp"):   optional_lines.append(f"  ✔️ DQP: {data['dqp']}")
-    if data.get("dq"):    optional_lines.append(f"  🚫 DQ: {data['dq']}")
-    if data.get("hire"):  optional_lines.append(f"  👑 Hire: {data['hire']}")
-    extras = ("\n" + "\n".join(optional_lines)) if optional_lines else ""
-
-    await msg.reply_text(
-        f"✅ Report saved! Great work, {recruiter_name}.\n\n"
-        f"📊 {data['date']} summary:\n"
-        f"  Leads AM: {data['leads_am']}\n"
-        f"  Leads PM: {data['leads_pm']}\n"
-        f"  Total Leads: {data['total_leads']}\n"
-        f"  Candidates: {data['total_incoming']}\n"
-        f"  Submissions: {data['submissions']}"
-        f"{extras}"
-    )
-
-# ── Commands ───────────────────────────────────────────────────────────────────
-
-async def cmd_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    today = datetime.now(TASHKENT).strftime("%m/%d/%Y")
-    template = (
-        f"📋 Daily Report Template:\n\n"
-        f"#{today}\n"
-        f"Leads Received AM - \n"
-        f"Leads Received PM - \n"
-        f"Total Number of Leads - \n"
-        f"Total Incoming Candidates - \n"
-        f"Number of submissions:\n"
-        f"(Names of the drivers and the carrier submitted for)\n\n"
-        f"✔️DQP (Name) :\n"
-        f"🚫DQ from DQP : \n"
-        f"👑 Hire :"
-    )
-    await update.message.reply_text(template)
-
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    submitted = get_submitted_today()
-    total = len(registry)
-    if submitted:
-        names = "\n".join(f"  ✅ {n}" for n in submitted)
-        not_yet = total - len(submitted)
-        await update.message.reply_text(
-            f"📊 Reports today ({len(submitted)}/{total}):\n{names}\n\n"
-            f"{'⏳ ' + str(not_yet) + ' recruiter(s) still pending.' if not_yet > 0 else '🎉 Everyone submitted!'}"
-        )
-    else:
-        await update.message.reply_text(f"No reports submitted yet today (0/{total}).")
-
-async def cmd_recruiters(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not registry:
-        await update.message.reply_text("No recruiters registered yet.")
-        return
-    names = "\n".join(f"  {i+1}. {name}" for i, name in enumerate(registry.values()))
-    await update.message.reply_text(f"👥 Registered recruiters ({len(registry)}):\n{names}")
-
-# ── Reminders ──────────────────────────────────────────────────────────────────
-
-async def send_reminder(app, is_first: bool = False):
-    submitted = get_submitted_today()
-    submitted_ids = set()
+async def analyze_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    thinking_msg = await update.message.reply_text("📸 Reading your screenshot... please wait.")
+    
     try:
-        from sheets import _get_sheet
-        sheet = _get_sheet()
-        today_str = datetime.now(TASHKENT).strftime("%m/%d/%Y")
-        rows = sheet.get_all_values()
-        submitted_ids = {r[2] for r in rows[1:] if r and r[0] == today_str}
-    except Exception:
-        pass
-
-    if is_first:
-        await app.bot.send_message(
-            chat_id=GROUP_CHAT_ID,
-            text=(
-                "⏰ Shift is over! Time to submit your daily report.\n\n"
-                "Please send your report in this group now.\n"
-                "Use /template to get the format.\n\n"
-                "📌 The first 5 fields are REQUIRED."
-            )
+        photo = update.message.photo[-1]
+        file = await context.bot.get_file(photo.file_id)
+        
+        async with httpx.AsyncClient() as http_client:
+            response = await http_client.get(file.file_path)
+            image_data = base64.standard_b64encode(response.content).decode("utf-8")
+        
+        caption = update.message.caption or "Please analyze this job post screenshot."
+        
+        api_response = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=1500,
+            system=SYSTEM_PROMPT,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": image_data,
+                            },
+                        },
+                        {
+                            "type": "text",
+                            "text": f"Please analyze this job post screenshot: {caption}"
+                        }
+                    ],
+                }
+            ],
         )
-    else:
-        # Tag unregistered or non-submitted recruiters
-        pending = [
-            (uid, name) for uid, name in registry.items()
-            if uid not in submitted_ids
-        ]
-        if not pending:
-            return  # Everyone submitted, no reminder needed
-        mentions = ", ".join(name for _, name in pending)
-        await app.bot.send_message(
-            chat_id=GROUP_CHAT_ID,
-            text=f"🔔 Reminder — please submit your report:\n{mentions}\n\nUse /template for the format."
-        )
-
-# ── Main ───────────────────────────────────────────────────────────────────────
+        
+        analysis = api_response.content[0].text
+        await thinking_msg.delete()
+        
+        if len(analysis) > 4000:
+            parts = [analysis[i:i+4000] for i in range(0, len(analysis), 4000)]
+            for part in parts:
+                await update.message.reply_text(part)
+        else:
+            await update.message.reply_text(analysis)
+            
+    except Exception as e:
+        await thinking_msg.delete()
+        await update.message.reply_text(f"❌ Error reading screenshot: {str(e)}\nTry sending the text instead.")
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    # Registration conversation
-    conv = ConversationHandler(
-        entry_points=[CommandHandler("start", cmd_start)],
-        states={ WAITING_FOR_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)] },
-        fallbacks=[CommandHandler("cancel", cmd_cancel)],
-    )
-    app.add_handler(conv)
-    app.add_handler(CommandHandler("template", cmd_template))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("recruiters", cmd_recruiters))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-
-    scheduler = AsyncIOScheduler(timezone=TASHKENT)
-
-    # First reminder at 15:00
-    scheduler.add_job(
-        lambda: app.create_task(send_reminder(app, is_first=True)),
-        trigger="cron", hour=15, minute=0
-    )
-    # Every 30 min from 15:30 until 23:30
-    for offset in range(1, 18):
-        h = 15 + (offset * 30) // 60
-        m = (offset * 30) % 60
-        if h > 23: break
-        scheduler.add_job(
-            lambda: app.create_task(send_reminder(app, is_first=False)),
-            trigger="cron", hour=h, minute=m
-        )
-
-    scheduler.start()
-    logger.info("Bot started.")
-    app.run_polling(drop_pending_updates=True)
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, analyze_text))
+    app.add_handler(MessageHandler(filters.PHOTO, analyze_photo))
+    logger.info("Bot is running...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
